@@ -8,13 +8,10 @@ Two modes:
   1. OpenAI mode  - sends a structured prompt to gpt-4o-mini and parses
                     the JSON response into Task objects.
   2. Mock mode    - regex-based fallback used when OPENAI_API_KEY is not set.
-                    Handles the canonical "cancel order + send email" pattern.
 
-Why JSON-prompt over function-calling?
-  Function calling returns structured tool calls directly, but requires the
-  model to map user intent onto pre-defined schemas. A JSON-prompt approach
-  is simpler to inspect, test, and mock without an API key, and still
-  produces a deterministic machine-readable plan.
+Feature 3 change: the mock planner now extracts ALL order IDs from the
+request and emits one cancel_order task per order ID. The OpenAI system
+prompt has been updated with the same rule.
 """
 
 import json
@@ -43,23 +40,24 @@ Available tools:
 - send_email(email: str, message: str)
 
 Rules:
-1. send_email must always come AFTER cancel_order when both are present.
-2. The "message" for send_email must be a human-readable confirmation
-   referencing the order ID and the action taken.
-3. If the request does not map to any tool, return an empty array [].
-4. If multiple email addresses are present, emit one send_email task
-   per address. All send_email tasks come after cancel_order.
-5. Include every email address exactly as written by the user. Do not
-   correct or guess addresses; pass them through verbatim so the
-   validator can check them.
+1. If multiple order IDs are mentioned, emit one cancel_order task per order ID.
+   All cancel_order tasks come BEFORE any send_email tasks.
+2. If multiple email addresses are present, emit one send_email task per address.
+   All send_email tasks come AFTER all cancel_order tasks.
+3. The "message" for send_email must be a human-readable confirmation listing
+   ALL cancelled order IDs.
+4. If the request does not map to any tool, return an empty array [].
+5. Include every email address exactly as written by the user. Do not correct
+   or guess addresses; pass them through verbatim so the validator can check them.
 
-Example output for two recipients:
+Example for two orders and two recipients:
 [
-  {"tool": "cancel_order", "args": {"order_id": "9921"}},
+  {"tool": "cancel_order", "args": {"order_id": "1001"}},
+  {"tool": "cancel_order", "args": {"order_id": "1002"}},
   {"tool": "send_email",   "args": {"email": "a@example.com",
-                                    "message": "Your order #9921 has been cancelled."}},
+                                    "message": "Your orders #1001 and #1002 have been cancelled."}},
   {"tool": "send_email",   "args": {"email": "b@example.com",
-                                    "message": "Your order #9921 has been cancelled."}}
+                                    "message": "Your orders #1001 and #1002 have been cancelled."}}
 ]"""
 
 
@@ -107,37 +105,21 @@ def _mock_plan(user_request: str) -> List[Task]:
     """
     Regex-based planner.
 
-    Handles:
-    - Single recipient:    one send_email task.
-    - Multiple recipients: one send_email task per address, preserving order.
-    - Invalid addresses:   passed through verbatim so the validator can reject
-                           them with a clear error. The old bug was that tokens
-                           without "@" (e.g. "abc", "notanemail") were silently
-                           dropped here, so the validator never saw them and the
-                           cancel step succeeded alone. Fixed by three-stage
-                           recipient extraction (see below).
-    - Email-only requests: validate_request() catches these before _mock_plan
-                           is ever called, so no special case needed here.
+    Feature 3: extracts ALL order IDs and emits one cancel_order task per ID.
+    The orders are independent so the orchestrator can run them in parallel.
 
-    Recipient extraction strategy
-    ------------------------------
-    Stage 1 - tokens containing "@": always proper email attempts.
-      e.g. "user@example.com", "bad@"
+    Order ID extraction:
+      - Prefer #-prefixed numbers: #1001, #1002
+      - Fall back to numbers after the word "order": "order 1001"
+      - Deduplicate preserving left-to-right order
 
-    Stage 2 - tokens after the prepositions "to" or "at": the user is
-      naming a recipient but may have typed a bare word instead of an
-      email address.
-      e.g. "email confirmation to abc" -> captures "abc"
+    Email extraction (three-stage, unchanged from original):
+      Stage 1: tokens containing "@"
+      Stage 2: bare tokens after prepositions "to" / "at"
+      Stage 3: tokens after "and" / "," when Stage 1 found at least one "@"
 
-    Stage 3 - tokens after "and" or "," when Stage 1 already found at
-      least one "@" token: the user is listing recipients and one of
-      them is malformed.
-      e.g. "email both valid@test.com and notanemail" -> captures "notanemail"
-
-    All captured tokens are deduplicated and passed to the validator,
-    which decides whether they are acceptable.
+    Confirmation message references ALL cancelled order IDs.
     """
-    # Words that should never be treated as email recipients
     STOPWORDS = {
         "me", "us", "them", "him", "her", "you", "the", "a", "an",
         "my", "your", "both", "all", "confirmation", "email", "mail",
@@ -146,33 +128,45 @@ def _mock_plan(user_request: str) -> List[Task]:
 
     tasks: List[Task] = []
 
-    order_match    = re.search(r"#?(\d+)", user_request)
-    order_id       = order_match.group(1) if order_match else None
-    cancel_keywords = re.search(r"\b(cancel|cancell?ation|remove|delete)\b", user_request, re.I)
-    email_keywords  = re.search(r"\b(email|mail|send|notify|confirmation)\b", user_request, re.I)
+    cancel_keywords = re.search(
+        r"\b(cancel|cancell?ation|remove|delete)\b", user_request, re.I
+    )
+    email_keywords = re.search(
+        r"\b(email|mail|send|notify|confirmation)\b", user_request, re.I
+    )
 
     # ------------------------------------------------------------------ #
-    # Stage 1: tokens that contain "@"
+    # Order ID extraction (Feature 3: find ALL IDs)
+    # ------------------------------------------------------------------ #
+    hash_ids = re.findall(r"#(\d+)", user_request)
+    if hash_ids:
+        raw_ids = hash_ids
+    else:
+        raw_ids = re.findall(r"\border\s+(\d+)", user_request, re.I)
+
+    # Deduplicate preserving order
+    seen_ids: set = set()
+    order_ids: List[str] = []
+    for oid in raw_ids:
+        if oid not in seen_ids:
+            seen_ids.add(oid)
+            order_ids.append(oid)
+
+    # ------------------------------------------------------------------ #
+    # Email extraction (three stages, unchanged)
     # ------------------------------------------------------------------ #
     at_tokens: List[str] = re.findall(r"[\w.+-]+@[\w.+-]+", user_request)
 
-    # ------------------------------------------------------------------ #
-    # Stage 2: bare tokens after "to" or "at" (recipient prepositions)
-    # ------------------------------------------------------------------ #
-    prep_candidates = re.findall(r"\b(?:to|at)\s+([\w.+-]+(?:@[\w.+-]+)?)", user_request, re.I)
+    prep_candidates = re.findall(
+        r"\b(?:to|at)\s+([\w.+-]+(?:@[\w.+-]+)?)", user_request, re.I
+    )
     prep_tokens = [
         t for t in prep_candidates
         if t.lower() not in STOPWORDS and t not in at_tokens
     ]
 
-    # ------------------------------------------------------------------ #
-    # Stage 3: tokens after "and" or "," when a list of recipients exists
-    # ------------------------------------------------------------------ #
     and_tokens: List[str] = []
     if at_tokens:
-        # Capture full token including "@..." so "b@test.com" after "and" is
-        # taken as one unit and deduplicated against at_tokens, rather than
-        # being split into "b" + "@test.com" by stopping at the "@" character.
         and_candidates = re.findall(
             r"(?:,|and)\s+([\w.+-]+(?:@[\w.+-]+)?)", user_request, re.I
         )
@@ -181,25 +175,37 @@ def _mock_plan(user_request: str) -> List[Task]:
             if t.lower() not in STOPWORDS and t not in at_tokens
         ]
 
-    # Merge, deduplicate, preserve order
-    seen: set = set()
+    seen_emails: set = set()
     email_tokens: List[str] = []
     for t in at_tokens + prep_tokens + and_tokens:
-        if t not in seen:
-            seen.add(t)
+        if t not in seen_emails:
+            seen_emails.add(t)
             email_tokens.append(t)
 
-    if cancel_keywords and order_id:
-        tasks.append(Task(tool="cancel_order", args={"order_id": order_id}))
+    # ------------------------------------------------------------------ #
+    # Build task list
+    # ------------------------------------------------------------------ #
 
-    if email_keywords and email_tokens and order_id:
+    # One cancel_order task per order ID (orchestrator runs them in parallel)
+    if cancel_keywords and order_ids:
+        for oid in order_ids:
+            tasks.append(Task(tool="cancel_order", args={"order_id": oid}))
+
+    # Confirmation message references all order IDs
+    if len(order_ids) == 1:
+        confirm_msg = f"Your order #{order_ids[0]} has been successfully cancelled."
+    elif order_ids:
+        ids_str = ", ".join(f"#{oid}" for oid in order_ids[:-1])
+        ids_str += f" and #{order_ids[-1]}"
+        confirm_msg = f"Your orders {ids_str} have been successfully cancelled."
+    else:
+        confirm_msg = "Your order has been successfully cancelled."
+
+    if email_keywords and email_tokens and order_ids:
         for email in email_tokens:
             tasks.append(Task(
                 tool="send_email",
-                args={
-                    "email":   email,
-                    "message": f"Your order #{order_id} has been successfully cancelled.",
-                },
+                args={"email": email, "message": confirm_msg},
             ))
 
     logger.debug("Mock plan produced %d tasks", len(tasks))
@@ -213,7 +219,6 @@ def _mock_plan(user_request: str) -> List[Task]:
 async def plan(user_request: str) -> List[Task]:
     """
     Returns an ordered list of Task objects derived from the user request.
-
     Tries OpenAI first; falls back to the regex mock on any error.
     """
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -223,7 +228,9 @@ async def plan(user_request: str) -> List[Task]:
             logger.info("Using OpenAI planner")
             return await _openai_plan(user_request)
         except Exception as exc:
-            logger.warning("OpenAI planner failed (%s). Falling back to mock.", exc)
+            logger.warning(
+                "OpenAI planner failed (%s). Falling back to mock.", exc
+            )
 
     logger.info("Using mock (regex) planner")
     return _mock_plan(user_request)

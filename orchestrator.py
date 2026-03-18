@@ -1,39 +1,38 @@
 """
 Orchestrator module.
 
-Responsibility: given an ordered list of Tasks produced by the Planner,
-execute them sequentially, enforce guardrails between steps, and return
-a final AgentResponse.
+Four features added vs the original:
 
-Design decisions
-----------------
-Sequential execution (not parallel):
-  The two tasks are data-dependent: send_email must reference the outcome of
-  cancel_order.  Parallelising them would require a two-phase approach that
-  adds complexity with no benefit for a two-node DAG.  Sequential async
-  coroutines are the right call here.
+Feature 1 - Retry with exponential backoff
+  cancel_order is the only unreliable tool (20% failure rate). Rather than
+  giving up on the first failure, the orchestrator retries up to max_retries
+  times with delays of base_delay * 2^(attempt-1) seconds. TypeError (wrong
+  args from the planner) is treated as a permanent failure and not retried.
 
-Guardrail position:
-  After every task execution the orchestrator inspects the result before
-  proceeding to the next task.  This is checked at the boundary between tasks,
-  not inside the tools themselves, keeping the tools free of policy logic.
+Feature 2 - Async job model
+  Orchestrator.run() now accepts an optional request_id. main.py generates
+  the UUID before launching the background task so the HTTP response can
+  return it immediately. The orchestrator just stamps it onto AgentResponse.
 
-State representation:
-  State lives on the Task objects (status, result, error fields).  There is no
-  separate state machine class.  For a two-task workflow this is sufficient and
-  avoids over-engineering.  Each request gets its own fresh Task list so there
-  is no cross-request state leakage.
+Feature 3 - Parallel cancel execution (true DAG)
+  All cancel_order tasks are gathered with asyncio.gather and run concurrently.
+  This matters when a user cancels multiple orders: the orders are independent
+  so there is no reason to cancel them one at a time. send_email tasks remain
+  sequential and only start once ALL cancel tasks have succeeded.
 
-LLM unreliability:
-  The Planner module already handles LLM failures by falling back to the mock
-  parser.  The orchestrator treats a missing or empty plan as a distinct failure
-  case and surfaces a clear error without executing any tools.
+Feature 4 - Per-task audit log
+  Task gains started_at, completed_at, duration_ms, and attempts fields.
+  AgentResponse gains started_at, completed_at, duration_ms for the pipeline
+  as a whole. These are set in _execute_with_retry and _execute_task.
 """
 
+import asyncio
 import logging
-from typing import List
+import uuid
+from datetime import datetime, timezone
+from typing import List, Optional
 
-from models import AgentRequest, AgentResponse, Task, TaskStatus
+from models import AgentResponse, Task, TaskStatus
 from planner import plan
 from tools import TOOL_REGISTRY
 from validator import ValidationError, validate_plan, validate_request
@@ -41,19 +40,48 @@ from validator import ValidationError, validate_plan, validate_request
 logger = logging.getLogger(__name__)
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 class Orchestrator:
-    async def run(self, user_request: str) -> AgentResponse:
+    def __init__(
+        self,
+        max_retries: int = 3,
+        retry_base_delay: float = 1.0,
+    ) -> None:
+        """
+        max_retries       : maximum attempts for cancel_order before giving up.
+                            Set to 1 in tests to skip retry waits.
+        retry_base_delay  : seconds for the first retry back-off interval.
+                            Subsequent intervals double each time.
+                            Set to 0 in tests to avoid sleeping.
+        """
+        self.max_retries      = max_retries
+        self.retry_base_delay = retry_base_delay
+
+    # ---------------------------------------------------------------------- #
+    # Public entry point
+    # ---------------------------------------------------------------------- #
+
+    async def run(
+        self,
+        user_request: str,
+        request_id: Optional[str] = None,
+    ) -> AgentResponse:
+        if request_id is None:
+            request_id = str(uuid.uuid4())
+
+        pipeline_start = _now()
+
         # ------------------------------------------------------------------ #
         # Step 0: Request-level validation (before any LLM call)
         # ------------------------------------------------------------------ #
         try:
             validate_request(user_request)
         except ValidationError as exc:
-            return AgentResponse(
-                success=False,
-                tasks=[],
-                message=f"Request rejected: {exc.reason}",
-            )
+            return self._early_exit(request_id, pipeline_start, [],
+                                    f"Request rejected: {exc.reason}")
 
         # ------------------------------------------------------------------ #
         # Step 1: Plan
@@ -62,18 +90,12 @@ class Orchestrator:
             tasks: List[Task] = await plan(user_request)
         except Exception as exc:
             logger.error("Planner raised: %s", exc)
-            return AgentResponse(
-                success=False,
-                tasks=[],
-                message=f"Planning failed: {exc}",
-            )
+            return self._early_exit(request_id, pipeline_start, [],
+                                    f"Planning failed: {exc}")
 
         if not tasks:
-            return AgentResponse(
-                success=False,
-                tasks=[],
-                message="No actionable steps could be extracted from the request.",
-            )
+            return self._early_exit(request_id, pipeline_start, [],
+                                    "No actionable steps could be extracted from the request.")
 
         # ------------------------------------------------------------------ #
         # Step 1b: Plan-level validation (after planning, before execution)
@@ -81,93 +103,240 @@ class Orchestrator:
         try:
             validate_plan(tasks)
         except ValidationError as exc:
-            return AgentResponse(
-                success=False,
-                tasks=tasks,
-                message=f"Plan rejected: {exc.reason}",
-            )
+            return self._early_exit(request_id, pipeline_start, tasks,
+                                    f"Plan rejected: {exc.reason}")
 
         # ------------------------------------------------------------------ #
-        # Step 2: Execute tasks in order, checking guardrails between each step
+        # Step 2: Split plan into phases
+        #
+        # cancel_tasks: run in PARALLEL with retry (Feature 1 + 3)
+        # email_tasks:  run SEQUENTIALLY after all cancels succeed
+        # other_tasks:  anything else, run sequentially before cancel phase
         # ------------------------------------------------------------------ #
-        for task in tasks:
-            tool_fn = TOOL_REGISTRY.get(task.tool)
+        cancel_tasks = [t for t in tasks if t.tool == "cancel_order"]
+        email_tasks  = [t for t in tasks if t.tool == "send_email"]
+        other_tasks  = [t for t in tasks
+                        if t.tool not in ("cancel_order", "send_email")]
 
-            # Unknown tool: skip and mark as failed
-            if tool_fn is None:
-                task.status = TaskStatus.FAILED
-                task.error  = f"Unknown tool '{task.tool}'."
-                logger.warning("Unknown tool requested: %s", task.tool)
-                # Treat an unknown tool as a hard stop
-                self._skip_remaining(tasks, tasks.index(task) + 1)
+        pipeline_failed = False
+
+        # ------------------------------------------------------------------ #
+        # Step 3: Other tasks (sequential, no retry)
+        # ------------------------------------------------------------------ #
+        for task in other_tasks:
+            await self._execute_task(task)
+            if task.status == TaskStatus.FAILED:
+                pipeline_failed = True
                 break
 
-            # Execute the tool
-            logger.info("Executing tool '%s' with args %s", task.tool, task.args)
+        # ------------------------------------------------------------------ #
+        # Step 4: Cancel tasks in PARALLEL with retry (Features 1 + 3)
+        # ------------------------------------------------------------------ #
+        if not pipeline_failed and cancel_tasks:
+            await asyncio.gather(*[
+                self._execute_with_retry(task) for task in cancel_tasks
+            ])
+            if any(t.status == TaskStatus.FAILED for t in cancel_tasks):
+                pipeline_failed = True
+
+        # ------------------------------------------------------------------ #
+        # Step 5: Email tasks sequentially — only if all prior phases passed
+        # ------------------------------------------------------------------ #
+        if pipeline_failed:
+            for t in email_tasks:
+                t.status = TaskStatus.SKIPPED
+                t.error  = "Skipped due to earlier failure."
+        else:
+            for task in email_tasks:
+                await self._execute_task(task)
+                if task.status == TaskStatus.FAILED:
+                    # Skip remaining email tasks on first email failure
+                    idx = email_tasks.index(task)
+                    for remaining in email_tasks[idx + 1:]:
+                        remaining.status = TaskStatus.SKIPPED
+                        remaining.error  = "Skipped due to earlier failure."
+                    break
+
+        # ------------------------------------------------------------------ #
+        # Step 6: Build response with pipeline-level audit fields (Feature 4)
+        # ------------------------------------------------------------------ #
+        pipeline_end = _now()
+        duration_ms  = round(
+            (pipeline_end - pipeline_start).total_seconds() * 1000, 2
+        )
+        overall_success = all(t.status == TaskStatus.SUCCESS for t in tasks)
+
+        return AgentResponse(
+            request_id   = request_id,
+            success      = overall_success,
+            tasks        = tasks,
+            message      = self._build_summary(tasks, overall_success),
+            started_at   = pipeline_start,
+            completed_at = pipeline_end,
+            duration_ms  = duration_ms,
+        )
+
+    # ---------------------------------------------------------------------- #
+    # Feature 1: retry with exponential backoff
+    # ---------------------------------------------------------------------- #
+
+    async def _execute_with_retry(self, task: Task) -> None:
+        """
+        Execute a cancel_order task with up to self.max_retries attempts.
+
+        Retry policy:
+          - Retries only on application-level failure (result["success"] == False).
+            This covers the simulated 20% failure rate.
+          - Does NOT retry on TypeError (wrong args from the planner) or on
+            unexpected exceptions. These are programming errors, not transient
+            failures, and retrying them would just repeat the same error.
+          - Delay between attempts: retry_base_delay * 2^(attempt-1)
+            e.g. 1s, 2s, 4s for base_delay=1 and max_retries=3.
+
+        Feature 4: populates started_at, completed_at, duration_ms, attempts.
+        """
+        task.started_at = _now()
+        tool_fn = TOOL_REGISTRY.get(task.tool)
+
+        if tool_fn is None:
+            task.status      = TaskStatus.FAILED
+            task.error       = f"Unknown tool '{task.tool}'."
+            task.attempts    = 0
+            task.completed_at = _now()
+            task.duration_ms  = 0.0
+            return
+
+        last_result = None
+
+        for attempt in range(1, self.max_retries + 1):
+            task.attempts = attempt
+
             try:
                 result = await tool_fn(**task.args)
             except TypeError as exc:
-                # Wrong arguments supplied by the planner
+                # Wrong argument names: permanent failure, do not retry.
                 task.status = TaskStatus.FAILED
                 task.error  = f"Argument error calling '{task.tool}': {exc}"
-                self._skip_remaining(tasks, tasks.index(task) + 1)
                 break
             except Exception as exc:
                 task.status = TaskStatus.FAILED
                 task.error  = f"Unexpected error in '{task.tool}': {exc}"
-                self._skip_remaining(tasks, tasks.index(task) + 1)
                 break
 
-            # Inspect the result for application-level failure
+            if isinstance(result, dict) and result.get("success") is False:
+                last_result = result
+                if attempt < self.max_retries:
+                    delay = self.retry_base_delay * (2 ** (attempt - 1))
+                    logger.warning(
+                        "Tool '%s' failed on attempt %d/%d. Retrying in %.1fs.",
+                        task.tool, attempt, self.max_retries, delay,
+                    )
+                    await asyncio.sleep(delay)
+                # Loop continues to next attempt
+            else:
+                task.status = TaskStatus.SUCCESS
+                task.result = result
+                logger.info("Tool '%s' succeeded on attempt %d.", task.tool, attempt)
+                break
+
+        else:
+            # All retry attempts exhausted without a successful result.
+            task.status = TaskStatus.FAILED
+            task.error  = (
+                last_result.get("reason", "All retry attempts exhausted.")
+                if last_result else "All retry attempts exhausted."
+            )
+            task.result = last_result
+            logger.warning(
+                "Tool '%s' failed after %d attempts.", task.tool, self.max_retries
+            )
+
+        task.completed_at = _now()
+        task.duration_ms  = round(
+            (task.completed_at - task.started_at).total_seconds() * 1000, 2
+        )
+
+    # ---------------------------------------------------------------------- #
+    # Single-attempt execution (send_email and other tools)
+    # ---------------------------------------------------------------------- #
+
+    async def _execute_task(self, task: Task) -> None:
+        """Execute a task exactly once with no retry. Used for send_email."""
+        task.started_at = _now()
+        task.attempts   = 1
+        tool_fn         = TOOL_REGISTRY.get(task.tool)
+
+        if tool_fn is None:
+            task.status      = TaskStatus.FAILED
+            task.error       = f"Unknown tool '{task.tool}'."
+            task.completed_at = _now()
+            task.duration_ms  = 0.0
+            return
+
+        logger.info("Executing tool '%s' with args %s", task.tool, task.args)
+
+        try:
+            result = await tool_fn(**task.args)
+        except TypeError as exc:
+            task.status = TaskStatus.FAILED
+            task.error  = f"Argument error calling '{task.tool}': {exc}"
+        except Exception as exc:
+            task.status = TaskStatus.FAILED
+            task.error  = f"Unexpected error in '{task.tool}': {exc}"
+        else:
             if isinstance(result, dict) and result.get("success") is False:
                 task.status = TaskStatus.FAILED
                 task.error  = result.get("reason", "Tool reported failure.")
                 task.result = result
-                logger.warning(
-                    "Tool '%s' returned failure. Stopping pipeline.", task.tool
-                )
-                # Guardrail: skip all subsequent tasks
-                self._skip_remaining(tasks, tasks.index(task) + 1)
-                break
-
-            task.status = TaskStatus.SUCCESS
-            task.result = result
-            logger.info("Tool '%s' succeeded.", task.tool)
-
-        # ------------------------------------------------------------------ #
-        # Step 3: Summarise
-        # ------------------------------------------------------------------ #
-        overall_success = all(t.status == TaskStatus.SUCCESS for t in tasks)
-        message = self._build_summary(tasks, overall_success)
-
-        return AgentResponse(success=overall_success, tasks=tasks, message=message)
+            else:
+                task.status = TaskStatus.SUCCESS
+                task.result = result
+                logger.info("Tool '%s' succeeded.", task.tool)
+        finally:
+            task.completed_at = _now()
+            task.duration_ms  = round(
+                (task.completed_at - task.started_at).total_seconds() * 1000, 2
+            )
 
     # ---------------------------------------------------------------------- #
     # Helpers
     # ---------------------------------------------------------------------- #
 
     @staticmethod
-    def _skip_remaining(tasks: List[Task], start_index: int) -> None:
-        """Mark all tasks from start_index onward as SKIPPED."""
-        for task in tasks[start_index:]:
-            task.status = TaskStatus.SKIPPED
-            task.error  = "Skipped due to earlier failure."
+    def _early_exit(
+        request_id: str,
+        started_at: datetime,
+        tasks: List[Task],
+        message: str,
+    ) -> AgentResponse:
+        completed_at = _now()
+        return AgentResponse(
+            request_id   = request_id,
+            success      = False,
+            tasks        = tasks,
+            message      = message,
+            started_at   = started_at,
+            completed_at = completed_at,
+            duration_ms  = round(
+                (completed_at - started_at).total_seconds() * 1000, 2
+            ),
+        )
 
     @staticmethod
     def _build_summary(tasks: List[Task], success: bool) -> str:
-        if success:
-            lines = ["All tasks completed successfully."]
-        else:
-            lines = ["Pipeline did not complete successfully."]
-
+        lines = (
+            ["All tasks completed successfully."]
+            if success else
+            ["Pipeline did not complete successfully."]
+        )
         for i, t in enumerate(tasks, 1):
             if t.status == TaskStatus.SUCCESS:
-                lines.append(f"  [{i}] {t.tool}: OK")
+                attempt_note = f" (attempt {t.attempts})" if t.attempts > 1 else ""
+                lines.append(f"  [{i}] {t.tool}: OK{attempt_note}")
             elif t.status == TaskStatus.FAILED:
                 lines.append(f"  [{i}] {t.tool}: FAILED - {t.error}")
             elif t.status == TaskStatus.SKIPPED:
                 lines.append(f"  [{i}] {t.tool}: SKIPPED")
             else:
-                lines.append(f"  [{i}] {t.tool}: PENDING (not reached)")
-
+                lines.append(f"  [{i}] {t.tool}: PENDING")
         return "\n".join(lines)
